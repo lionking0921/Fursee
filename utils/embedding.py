@@ -1,6 +1,7 @@
 import logging
 import os
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import nullcontext
 
 import torch
 import torch.multiprocessing as mp
@@ -212,10 +213,15 @@ def extract_stage2_features_batched(
             continue
 
         pixel_values = batch["pixel_values"].to(device=torch_device, non_blocking=torch_device.type == "cuda")
-        with torch.inference_mode():
+        precision_context = (
+            torch.autocast(device_type="cuda", dtype=torch.float16)
+            if torch_device.type == "cuda"
+            else nullcontext()
+        )
+        with torch.inference_mode(), precision_context:
             embeddings = model(pixel_values)
 
-        vectors = embeddings.detach().cpu().tolist()
+        vectors = embeddings.detach().float().cpu().tolist()
         for original_index, img_name, metadata, vec in zip(batch["indices"], batch["image_names"], batch["metadata"], vectors):
             feature_items.append((original_index, {"key": img_name, "vector": vec, "metadata": metadata}))
     return feature_items

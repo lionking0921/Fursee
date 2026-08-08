@@ -46,6 +46,9 @@ class VectorDatabase:
                 self.vectors = self.vectors.reshape(1, -1)
         self.metric = metric
         self.metadata = self._normalize_metadata(metadata)
+        self._normalized_vectors_cache = None
+        self._torch_vectors = None
+        self._torch_device = None
         self._validate()
 
     @staticmethod
@@ -179,13 +182,75 @@ class VectorDatabase:
             self.vectors = np.vstack([self.vectors, new_vectors])
         self.keys.extend(new_keys)
         self.metadata.extend(new_metadata)
+        self._normalized_vectors_cache = None
+        self._torch_vectors = None
+        self._torch_device = None
         self._validate()
 
     def normalized_vectors(self):
         if self.vectors.size == 0:
             return self.vectors.copy()
-        norms = np.linalg.norm(self.vectors, axis=1, keepdims=True)
-        return self.vectors / (norms + 1e-8)
+        if self._normalized_vectors_cache is None:
+            norms = np.linalg.norm(self.vectors, axis=1, keepdims=True)
+            self._normalized_vectors_cache = np.ascontiguousarray(
+                self.vectors / (norms + 1e-8),
+                dtype=np.float32,
+            )
+        return self._normalized_vectors_cache
+
+    @property
+    def search_device(self):
+        return str(self._torch_device) if self._torch_device is not None else "cpu"
+
+    def enable_torch_search(self, device):
+        import torch
+
+        torch_device = torch.device(device)
+        if torch_device.type == "cpu":
+            self.disable_torch_search()
+            return self
+        if torch_device.type != "cuda":
+            raise ValueError(f"Unsupported vector search device: {torch_device}")
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is not available for vector search.")
+
+        self._torch_vectors = torch.from_numpy(self.normalized_vectors()).to(torch_device)
+        self._torch_device = torch_device
+        return self
+
+    def disable_torch_search(self):
+        self._torch_vectors = None
+        self._torch_device = None
+
+    def _top_k_torch(self, query_vector, k, include_mask=None):
+        import torch
+
+        query = torch.as_tensor(
+            np.asarray(query_vector, dtype=np.float32),
+            dtype=torch.float32,
+            device=self._torch_device,
+        ).reshape(-1)
+        if query.shape[0] != self.dimension:
+            raise ValueError("Query vector dimension must match the database vectors.")
+        query = query / (torch.linalg.vector_norm(query) + 1e-8)
+        similarities = torch.mv(self._torch_vectors, query)
+
+        if include_mask is not None:
+            include_mask = np.asarray(include_mask, dtype=bool)
+            if include_mask.shape[0] != similarities.shape[0]:
+                raise ValueError("include_mask length must match the number of vectors.")
+            torch_mask = torch.as_tensor(include_mask, dtype=torch.bool, device=self._torch_device)
+            similarities = similarities.masked_fill(~torch_mask, -torch.inf)
+
+        result_count = min(max(int(k), 0), similarities.shape[0])
+        if result_count == 0:
+            return np.array([], dtype=np.int64), np.array([], dtype=np.float32)
+        scores, indices = torch.topk(similarities, result_count, largest=True, sorted=True)
+        if include_mask is not None:
+            finite = torch.isfinite(scores)
+            scores = scores[finite]
+            indices = indices[finite]
+        return indices.cpu().numpy(), scores.cpu().numpy()
 
     def is_augmented_mask(self):
         return np.array([
@@ -206,10 +271,12 @@ class VectorDatabase:
         )
 
     def top_k(self, query_vector, k, include_mask=None):
-        vectors = self.normalized_vectors()
-        if vectors.shape[0] == 0:
+        if self.vectors.shape[0] == 0:
             return np.array([], dtype=np.int64), np.array([], dtype=np.float32)
+        if self._torch_vectors is not None:
+            return self._top_k_torch(query_vector, k, include_mask=include_mask)
 
+        vectors = self.normalized_vectors()
         query = np.asarray(query_vector, dtype=np.float32).reshape(1, -1)
         query = query / (np.linalg.norm(query, axis=1, keepdims=True) + 1e-8)
         similarities = np.dot(vectors, query[0])
